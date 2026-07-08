@@ -1,0 +1,35 @@
+# Build artifacts (ISOs, Packer JSON, update packages)
+Artifacts/
+
+# Working mount directories
+Mount/
+
+# Log files
+Logs/
+
+# Downloaded update packages (.msu, .cab)
+*.msu
+*.cab
+
+# ISO files
+*.iso
+
+# WIM files (large, generated)
+*.wim
+
+# Extracted ISO working directories
+Work/
+
+# PowerShell test output
+TestResults/
+*.xml
+
+# Editor/IDE
+.vs/
+*.suo
+.vscode/
+
+# Windows
+Thumbs.db
+Desktop.ini
+$RECYCLE.BIN/
