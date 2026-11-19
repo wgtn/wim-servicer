@@ -56,8 +56,8 @@ function Install-AdkPrerequisites {
     #>
     [CmdletBinding()]
     param(
-        [string]$AdkUrl = 'https://go.microsoft.com/fwlink/?linkid=2243390',
-        [string]$WinPeUrl = 'https://go.microsoft.com/fwlink/?linkid=2243391',
+        [string]$AdkUrl = 'https://go.microsoft.com/fwlink/?linkid=2289980',
+        [string]$WinPeUrl = 'https://go.microsoft.com/fwlink/?linkid=2289981',
         [switch]$Force,
         [scriptblock]$LogCallback = { param($m,$l) Write-Host $m }
     )
