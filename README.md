@@ -28,6 +28,8 @@ Notes:
 - The script fast-fails with clear remediation if key prerequisites are missing.
 - You can auto-bootstrap ADK + WinPE by using `-AutoInstallAdk` on a real run.
 - No external PowerShell modules are required.
+- DISM executable calls prefer the AMD64 ADK DISM and fall back to `System32\dism.exe` if it is absent. The selected path and file version are logged; the Windows image PowerShell cmdlets use their own DISM module.
+- DISM executable calls and Windows image cmdlets use the script's `Scratch` directory by default. Override it with `-ScratchDirectory`; relative paths resolve against the current PowerShell location. The directory is created when needed and inherits its parent permissions; restrict it to administrators and trusted build accounts before considering a security exclusion. The script does not configure permissions or antivirus exclusions.
 - DISM package apply now logs heartbeat progress every 5 minutes and enforces a configurable timeout.
 
 ## Quick start
@@ -54,6 +56,18 @@ Dry run validates orchestration and logs planned actions without downloading, mo
 
 By default, when `-OsFamily` is not supplied, the script extracts the ISO and inspects `sources\install.wim` image names to auto-detect which configured family to process.
 
+Alternatively, pass `-SourceIsoPath` with a directory containing `manifest.txt` and the ISO named in that manifest. Use either `-SourceIso` or `-SourceIsoPath`, not both. The manifest must include the ISO filename and its expected SHA256 hash; the hash is verified before the script installs prerequisites or processes the ISO.
+
+```text
+DownloadedAtUtc=<UTC timestamp>
+FileName=WS2025.iso
+SHA256=<expected 64-character hexadecimal SHA256>
+```
+
+```powershell
+.\Invoke-WindowsImageServicing.ps1 -SourceIsoPath "C:\ISOs\WS2025" -WorkingDirectory "C:\Work\WS2025"
+```
+
 Real run with automatic ADK/WinPE install if missing:
 
 ```powershell
@@ -78,16 +92,23 @@ Optional output override:
 .\Invoke-WindowsImageServicing.ps1 -SourceIso "C:\ISOs\WS2025.iso" -WorkingDirectory "C:\Work\WS2025" -OutputDirectory "C:\Artifacts"
 ```
 
+Choose a fixed DISM scratch location:
+
+```powershell
+.\Invoke-WindowsImageServicing.ps1 -SourceIso "C:\ISOs\WS2025.iso" -ScratchDirectory "D:\DismScratch"
+```
+
 ## How it works
 
 1. Loads `config.json` and enabled OS families.
-2. Queries Microsoft Update Catalog search pages and resolves real `.msu`/`.cab` links.
-3. Downloads the latest matching update package(s) with retry and basic validation.
-4. Discovers target editions from `install.wim` and creates a dedicated build workspace per edition.
-5. Exports a single-index `install.wim` for that edition and applies packages with DISM.
-6. Optionally services `boot.wim` (disabled by default for setup stability).
-7. Rebuilds one BIOS+UEFI bootable ISO per edition via `oscdimg`.
-8. Computes SHA256 and emits one Packer artifact JSON per edition.
+2. Resolves the source ISO from `-SourceIso` or, for `-SourceIsoPath`, validates the ISO filename and SHA256 from `manifest.txt`.
+3. Queries Microsoft Update Catalog search pages and resolves real `.msu`/`.cab` links.
+4. Downloads the latest matching update package(s) with retry and basic validation.
+5. Discovers target editions from `install.wim` and creates a dedicated build workspace per edition.
+6. Exports a single-index `install.wim` for that edition and applies packages with DISM.
+7. Optionally services `boot.wim` (disabled by default for setup stability).
+8. Rebuilds one BIOS+UEFI bootable ISO per edition via `oscdimg`.
+9. Computes SHA256 and emits one Packer artifact JSON per edition.
 
 During servicing, the log prints each selected source WIM index and resulting edition-specific build so you can see exactly which Standard, Datacenter, or Desktop Experience ISO is being produced.
 

@@ -4,6 +4,9 @@ Artifacts/
 # Working mount directories
 Mount/
 
+# DISM scratch files
+Scratch/
+
 # Log files
 Logs/
 

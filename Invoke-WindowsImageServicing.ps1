@@ -9,10 +9,19 @@
     and emit a Packer artifact (iso_url + sha256). OS targets are data-driven in config.json.
 
 .PARAMETER SourceIso
-    Path to the source Windows ISO (skipped in -DryRun).
+    Path to the source Windows ISO. Use this or SourceIsoPath for a real run.
+
+.PARAMETER SourceIsoPath
+    Directory containing manifest.txt and the source ISO named in it. The manifest must
+    include FileName and SHA256 entries; the ISO hash is verified before servicing, even
+    in -DryRun mode when this option is supplied.
 
 .PARAMETER WorkingDirectory
     Folder where the ISO is extracted and WIMs are serviced.
+
+.PARAMETER ScratchDirectory
+    DISM scratch directory. Defaults to Scratch next to this script. Relative paths
+    are resolved against the current PowerShell location.
 
 .PARAMETER OutputDirectory
     Override config artifactsRoot.
@@ -46,17 +55,21 @@
 .EXAMPLE
     .\Invoke-WindowsImageServicing.ps1 -DryRun
     .\Invoke-WindowsImageServicing.ps1 -SourceIso C:\ISOs\WS2022.iso -WorkingDirectory C:\Work\WS2022
+    .\Invoke-WindowsImageServicing.ps1 -SourceIsoPath C:\ISOs\WS2025 -WorkingDirectory C:\Work\WS2025
+    .\Invoke-WindowsImageServicing.ps1 -SourceIso C:\ISOs\WS2025.iso -ScratchDirectory D:\DismScratch
 #>
 [CmdletBinding()]
 param(
     [string]$SourceIso,
+    [string]$SourceIsoPath,
     [string]$WorkingDirectory = ".\Work",
     [string]$OutputDirectory,
     [string]$ConfigPath = "$PSScriptRoot\config.json",
     [switch]$DryRun,
     [switch]$AutoInstallAdk,
     [string]$OsFamily,
-    [string]$Edition
+    [string]$Edition,
+    [ValidateNotNullOrEmpty()][string]$ScratchDirectory = (Join-Path $PSScriptRoot 'Scratch')
 )
 
 $ErrorActionPreference = 'Stop'
@@ -65,6 +78,8 @@ Import-Module "$PSScriptRoot\Modules\Config.psm1"       -Force
 Import-Module "$PSScriptRoot\Modules\UpdateCatalog.psm1" -Force
 Import-Module "$PSScriptRoot\Modules\WimServicing.psm1" -Force
 Import-Module "$PSScriptRoot\Modules\IsoTools.psm1"     -Force
+
+$ScratchDirectory = Set-DismScratchDirectory -Path $ScratchDirectory
 
 function Test-Prerequisite {
     param([scriptblock]$Test, [string]$Failure)
@@ -225,6 +240,62 @@ if ($OsFamily) {
 
 Start-ServicingLog -LogsRoot $cfg.settings.logsRoot | Out-Null
 $log = { param($m,$l) if (-not $l) { $l = 'INFO' }; Write-ServicingLog -Message $m -Level $l }
+Write-ServicingLog -Level INFO -Message "DISM scratch directory: $ScratchDirectory"
+
+if (-not [string]::IsNullOrWhiteSpace($SourceIso) -and -not [string]::IsNullOrWhiteSpace($SourceIsoPath)) {
+    throw 'Specify either -SourceIso or -SourceIsoPath, not both.'
+}
+
+if (-not [string]::IsNullOrWhiteSpace($SourceIsoPath)) {
+    if (-not (Test-Path -LiteralPath $SourceIsoPath -PathType Container)) {
+        throw "SourceIsoPath directory not found: '$SourceIsoPath'."
+    }
+
+    $sourceDirectory = (Resolve-Path -LiteralPath $SourceIsoPath -ErrorAction Stop).Path
+    $manifestPath = Join-Path $sourceDirectory 'manifest.txt'
+    if (-not (Test-Path -LiteralPath $manifestPath -PathType Leaf)) {
+        throw "Source ISO manifest not found: '$manifestPath'."
+    }
+
+    $manifestValues = @{}
+    foreach ($line in Get-Content -LiteralPath $manifestPath -ErrorAction Stop) {
+        if ($line -match '^\s*([^=]+?)\s*=(.*)$') {
+            $key = $matches[1].Trim()
+            if ($manifestValues.ContainsKey($key)) {
+                throw "Duplicate '$key' entry in source ISO manifest: '$manifestPath'."
+            }
+            $manifestValues[$key] = $matches[2].Trim()
+        }
+    }
+
+    if (-not $manifestValues.ContainsKey('FileName') -or [string]::IsNullOrWhiteSpace($manifestValues.FileName)) {
+        throw "Source ISO manifest is missing a non-empty FileName entry: '$manifestPath'."
+    }
+    if (-not $manifestValues.ContainsKey('SHA256') -or $manifestValues.SHA256 -notmatch '^[A-Fa-f0-9]{64}$') {
+        throw "Source ISO manifest must contain a SHA256 entry with exactly 64 hexadecimal characters: '$manifestPath'."
+    }
+    if ([IO.Path]::GetFileName($manifestValues.FileName) -ne $manifestValues.FileName -or $manifestValues.FileName -match '[/\\]') {
+        throw "FileName in source ISO manifest must be a filename, not a path: '$($manifestValues.FileName)'."
+    }
+
+    $SourceIso = Join-Path $sourceDirectory $manifestValues.FileName
+    if (-not (Test-Path -LiteralPath $SourceIso -PathType Leaf)) {
+        throw "Source ISO listed in manifest was not found: '$SourceIso'."
+    }
+
+    $actualSourceHash = (Get-FileHash -LiteralPath $SourceIso -Algorithm SHA256 -ErrorAction Stop).Hash
+    if ($actualSourceHash -ne $manifestValues.SHA256) {
+        throw "Source ISO SHA256 mismatch for '$SourceIso'. Expected $($manifestValues.SHA256); got $actualSourceHash."
+    }
+    Write-ServicingLog -Level SUCCESS -Message "Source ISO SHA256 verified from manifest: $SourceIso ($actualSourceHash)"
+} elseif (-not [string]::IsNullOrWhiteSpace($SourceIso)) {
+    if (-not (Test-Path -LiteralPath $SourceIso -PathType Leaf)) {
+        throw "SourceIso not found: '$SourceIso'."
+    }
+    $SourceIso = (Resolve-Path -LiteralPath $SourceIso -ErrorAction Stop).Path
+} elseif (-not $DryRun) {
+    throw 'Specify either -SourceIso or -SourceIsoPath for a real run.'
+}
 
 # --- Fast-fail prerequisite checks (skipped in DryRun) ---
 if (-not $DryRun) {
@@ -237,7 +308,6 @@ if (-not $DryRun) {
     }
     Test-Prerequisite { Find-Oscdimg } "oscdimg.exe not found. Install Windows ADK Deployment Tools or run with -AutoInstallAdk."
     Test-Prerequisite { Test-WinPeAddonInstalled } "WinPE add-on not found. Install WinPE add-on or run with -AutoInstallAdk."
-    Test-Prerequisite { Test-Path $SourceIso } "SourceIso not found: '$SourceIso'."
     $free = (Get-PSDrive (Split-Path $WorkingDirectory -Qualifier).TrimEnd(':')).Free
     Test-Prerequisite { $free -gt 30GB } "Need ~30 GB free; have $([math]::Round($free/1GB,1)) GB."
 } else { Write-ServicingLog -Level WARN -Message "DRY RUN: no downloads, mounts, or ISO build." }

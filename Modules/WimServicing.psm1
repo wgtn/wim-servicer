@@ -7,6 +7,51 @@
     Each index mounts to a unique directory. Use -DryRun to log actions without touching DISM.
 #>
 
+$script:DismScratchDir = Join-Path (Split-Path -Parent $PSScriptRoot) 'Scratch'
+
+function Set-DismScratchDirectory {
+    <#
+    .SYNOPSIS
+        Sets the scratch directory used by DISM executable calls and image cmdlets.
+    #>
+    [CmdletBinding()]
+    param([Parameter(Mandatory)][ValidateNotNullOrEmpty()][string]$Path)
+
+    if ([string]::IsNullOrWhiteSpace($Path)) {
+        throw 'DISM scratch directory must not be empty.'
+    }
+    $provider = $null
+    $drive = $null
+    $resolvedPath = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Path, [ref]$provider, [ref]$drive)
+    if ($provider.Name -ne 'FileSystem') {
+        throw "DISM scratch directory must be a filesystem path: '$Path'."
+    }
+    $script:DismScratchDir = $resolvedPath
+    return $script:DismScratchDir
+}
+
+function Initialize-DismScratchDirectory {
+    if (-not (Test-Path -LiteralPath $script:DismScratchDir -PathType Container)) {
+        New-Item -ItemType Directory -Path $script:DismScratchDir -Force -ErrorAction Stop | Out-Null
+    }
+}
+
+function Initialize-DismExe {
+    param([scriptblock]$LogCallback)
+
+    Initialize-DismScratchDirectory
+    $script:DismExe = "${env:ProgramFiles(x86)}\Windows Kits\10\Assessment and Deployment Kit\Deployment Tools\amd64\DISM\dism.exe"
+    if (-not (Test-Path -LiteralPath $script:DismExe -PathType Leaf)) {
+        $script:DismExe = "$env:windir\System32\dism.exe"
+        & $LogCallback "  ADK DISM not found; falling back to '$script:DismExe'." 'WARN'
+    }
+    if (-not (Test-Path -LiteralPath $script:DismExe -PathType Leaf)) {
+        throw "DISM executable not found: '$script:DismExe'."
+    }
+    & $LogCallback "  Using DISM: $script:DismExe (file version: $((Get-Item -LiteralPath $script:DismExe).VersionInfo.FileVersion))" 'INFO'
+    & $LogCallback "  DISM scratch directory: $script:DismScratchDir" 'INFO'
+}
+
 function Get-WimIndexes {
     <#
     .SYNOPSIS
@@ -20,7 +65,8 @@ function Get-WimIndexes {
             [pscustomobject]@{ Index = 2; Name = 'Windows Server 2022 Standard (Desktop Experience)' }
         )
     }
-    Get-WindowsImage -ImagePath $WimPath | Select-Object @{n='Index';e={$_.ImageIndex}}, @{n='Name';e={$_.ImageName}}
+    Initialize-DismScratchDirectory
+    Get-WindowsImage -ImagePath $WimPath -ScratchDirectory $script:DismScratchDir | Select-Object @{n='Index';e={$_.ImageIndex}}, @{n='Name';e={$_.ImageName}}
 }
 
 function Invoke-DismAddPackage {
@@ -39,13 +85,15 @@ function Invoke-DismAddPackage {
         [switch]$DryRun
     )
     if ($DryRun) { return }
+    Initialize-DismExe -LogCallback $LogCallback
     $argList = @(
         "/Image:$MountDir",
         '/Add-Package',
-        "/PackagePath:$PackagePath"
+        "/PackagePath:$PackagePath",
+        "/ScratchDir:`"$script:DismScratchDir`""
     )
     & $LogCallback "    DISM started for '$PackagePath' (timeout: ${TimeoutMinutes}m)" 'INFO'
-    $p = Start-Process -FilePath 'dism.exe' -ArgumentList $argList -NoNewWindow -PassThru
+    $p = Start-Process -FilePath $script:DismExe -ArgumentList $argList -NoNewWindow -PassThru
     $sw = [System.Diagnostics.Stopwatch]::StartNew()
     $nextHeartbeatAtMinute = 5
     while (-not $p.HasExited) {
@@ -92,14 +140,16 @@ function Invoke-DismUnmountImage {
         return
     }
 
+    Initialize-DismExe -LogCallback $LogCallback
     $argList = @(
         '/Unmount-Image',
         "/MountDir:$MountDir",
-        $(if ($Discard) { '/Discard' } else { '/Commit' })
+        $(if ($Discard) { '/Discard' } else { '/Commit' }),
+        "/ScratchDir:`"$script:DismScratchDir`""
     )
 
     & $LogCallback "    DISM unmount started for '$MountDir' (mode: $mode, timeout: ${TimeoutMinutes}m)" 'INFO'
-    $p = Start-Process -FilePath 'dism.exe' -ArgumentList $argList -NoNewWindow -PassThru
+    $p = Start-Process -FilePath $script:DismExe -ArgumentList $argList -NoNewWindow -PassThru
     $sw = [System.Diagnostics.Stopwatch]::StartNew()
     $nextHeartbeatAtMinute = 5
     while (-not $p.HasExited) {
@@ -222,7 +272,8 @@ function Invoke-DismCleanupWim {
         & $LogCallback '  [DryRun] would run dism.exe /Cleanup-Wim' 'INFO'
         return
     }
-    $p = Start-Process -FilePath 'dism.exe' -ArgumentList '/Cleanup-Wim' -Wait -NoNewWindow -PassThru
+    Initialize-DismExe -LogCallback $LogCallback
+    $p = Start-Process -FilePath $script:DismExe -ArgumentList @('/Cleanup-Wim', "/ScratchDir:`"$script:DismScratchDir`"") -Wait -NoNewWindow -PassThru
     if ($p.ExitCode -ne 0) {
         & $LogCallback "  WARN: dism.exe /Cleanup-Wim returned exit code $($p.ExitCode). Continuing." 'WARN'
     }
@@ -240,6 +291,7 @@ function Reset-MountDirectory {
         [switch]$DryRun
     )
     if ($DryRun) { return }
+    Initialize-DismScratchDirectory
     if (-not (Test-Path $MountPath)) {
         New-Item -ItemType Directory -Path $MountPath -Force | Out-Null
         return
@@ -247,14 +299,14 @@ function Reset-MountDirectory {
 
     $mountedAtPath = @()
     try {
-        $mountedAtPath = @(Get-WindowsImage -Mounted -ErrorAction Stop | Where-Object { $_.Path -ieq $MountPath })
+        $mountedAtPath = @(Get-WindowsImage -Mounted -ScratchDirectory $script:DismScratchDir -ErrorAction Stop | Where-Object { $_.Path -ieq $MountPath })
     } catch {
         & $LogCallback "  WARN: Failed to query mounted images before reset of '$MountPath': $($_.Exception.Message)" 'WARN'
     }
     if ($mountedAtPath.Count -gt 0) {
         & $LogCallback "  WARN: Stale mounted image detected at '$MountPath'. Discarding previous mount." 'WARN'
         try {
-            Dismount-WindowsImage -Path $MountPath -Discard -ErrorAction Stop | Out-Null
+            Dismount-WindowsImage -Path $MountPath -Discard -ScratchDirectory $script:DismScratchDir -ErrorAction Stop | Out-Null
         } catch {
             & $LogCallback "  WARN: Failed to dismount stale image at '$MountPath': $($_.Exception.Message)" 'WARN'
         }
@@ -290,6 +342,7 @@ function New-SingleIndexWim {
         return $DestinationWimPath
     }
 
+    Initialize-DismScratchDirectory
     $destDir = Split-Path -Parent $DestinationWimPath
     if (-not (Test-Path $destDir)) {
         New-Item -ItemType Directory -Path $destDir -Force | Out-Null
@@ -302,6 +355,7 @@ function New-SingleIndexWim {
         -SourceImagePath $SourceWimPath `
         -SourceIndex $SourceIndex `
         -DestinationImagePath $DestinationWimPath `
+        -ScratchDirectory $script:DismScratchDir `
         -CheckIntegrity `
         -CompressionType Max `
         -ErrorAction Stop | Out-Null
@@ -346,7 +400,7 @@ function Update-WimImage {
         }
         Reset-MountDirectory -MountPath $mount -LogCallback $LogCallback
         try {
-            Mount-WindowsImage -ImagePath $WimPath -Index $idx -Path $mount -ErrorAction Stop | Out-Null
+            Mount-WindowsImage -ImagePath $WimPath -Index $idx -Path $mount -ScratchDirectory $script:DismScratchDir -ErrorAction Stop | Out-Null
             foreach ($p in $Packages) {
                 & $LogCallback "  Applying $p" 'INFO'
                 Invoke-DismAddPackage -MountDir $mount -PackagePath $p -TimeoutMinutes $PackageTimeoutMinutes -LogCallback $LogCallback
@@ -361,4 +415,4 @@ function Update-WimImage {
     }
 }
 
-Export-ModuleMember -Function Get-WimIndexes, Invoke-DismAddPackage, Expand-UpdatePackage, Update-WimImage, New-SingleIndexWim
+Export-ModuleMember -Function Set-DismScratchDirectory, Get-WimIndexes, Invoke-DismAddPackage, Expand-UpdatePackage, Update-WimImage, New-SingleIndexWim
